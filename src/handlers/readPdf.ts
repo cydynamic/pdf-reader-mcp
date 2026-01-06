@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { OPS } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { resolvePath, PROJECT_ROOT } from '../utils/pathUtils.js';
@@ -106,6 +107,11 @@ const ReadPdfArgsSchema = z
       .optional()
       .default(true)
       .describe('Include the total number of pages for each PDF.'),
+    include_images: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe('Extract embedded images from PDF pages and return them as base64-encoded data.'),
   })
   .strict();
 
@@ -127,12 +133,22 @@ interface ExtractedPageText {
   text: string;
 }
 
+interface ExtractedImage {
+  page: number;
+  index: number;
+  width: number;
+  height: number;
+  format: 'grayscale' | 'rgb' | 'rgba';
+  data: string; // base64 encoded
+}
+
 interface PdfResultData {
   info?: PdfInfo;
   metadata?: PdfMetadata;
   num_pages?: number;
   full_text?: string;
   page_texts?: ExtractedPageText[];
+  images?: ExtractedImage[];
   warnings?: string[];
 }
 
@@ -275,7 +291,7 @@ const extractMetadataAndPageCount = async (
   return output;
 };
 
-// Extracts text from specified pages
+// Extracts text from specified pages with Y-coordinate based ordering
 const extractPageTexts = async (
   pdfDocument: pdfjsLib.PDFDocumentProxy,
   pagesToProcess: number[],
@@ -287,9 +303,19 @@ const extractPageTexts = async (
     try {
       const page = await pdfDocument.getPage(pageNum);
       const textContent = await page.getTextContent();
-      pageText = textContent.items
-        .map((item: unknown) => (item as { str: string }).str) // Type assertion
-        .join('');
+
+      // Sort text items by Y-coordinate (top to bottom) for proper content ordering
+      const sortedItems = textContent.items
+        .map((item: unknown) => {
+          const textItem = item as { str: string; transform?: number[] };
+          return {
+            str: textItem.str,
+            y: textItem.transform?.[5] ?? 0, // Y coordinate, default to 0 if not available
+          };
+        })
+        .sort((a, b) => b.y - a.y); // Sort descending (top to bottom in PDF coordinates)
+
+      pageText = sortedItems.map((item) => item.str).join('');
     } catch (pageError: unknown) {
       const message = pageError instanceof Error ? pageError.message : String(pageError);
       console.warn(
@@ -302,6 +328,111 @@ const extractPageTexts = async (
   // Sorting is likely unnecessary if pagesToProcess was sorted, but keep for safety
   extractedPageTexts.sort((a, b) => a.page - b.page);
   return extractedPageTexts;
+};
+
+// Extract images from a single page
+const extractImagesFromPage = async (
+  page: pdfjsLib.PDFPageProxy,
+  pageNum: number
+): Promise<ExtractedImage[]> => {
+  const images: ExtractedImage[] = [];
+
+  try {
+    const operatorList = await page.getOperatorList();
+
+    // Find all image painting operations
+    const imageIndices: number[] = [];
+    for (let i = 0; i < operatorList.fnArray.length; i++) {
+      const op = operatorList.fnArray[i];
+      if (op === OPS.paintImageXObject || op === OPS.paintXObject) {
+        imageIndices.push(i);
+      }
+    }
+
+    // Extract each image using Promise-based approach
+    const imagePromises = imageIndices.map(
+      (imgIndex, arrayIndex) =>
+        new Promise<ExtractedImage | null>((resolve) => {
+          const argsArray = operatorList.argsArray[imgIndex];
+          if (!argsArray || argsArray.length === 0) {
+            resolve(null);
+            return;
+          }
+
+          const imageName = argsArray[0] as string;
+
+          // Use callback-based get() as images may not be resolved yet
+          page.objs.get(imageName, (imageData: unknown) => {
+            if (!imageData || typeof imageData !== 'object') {
+              resolve(null);
+              return;
+            }
+
+            const img = imageData as {
+              width?: number;
+              height?: number;
+              data?: Uint8Array;
+              kind?: number;
+            };
+
+            if (!img.data || !img.width || !img.height) {
+              resolve(null);
+              return;
+            }
+
+            // Determine image format based on kind
+            // kind === 1 = grayscale, 2 = RGB, 3 = RGBA
+            const format = img.kind === 1 ? 'grayscale' : img.kind === 3 ? 'rgba' : 'rgb';
+
+            // Convert Uint8Array to base64
+            const base64 = Buffer.from(img.data).toString('base64');
+
+            resolve({
+              page: pageNum,
+              index: arrayIndex,
+              width: img.width,
+              height: img.height,
+              format,
+              data: base64,
+            });
+          });
+        })
+    );
+
+    const resolvedImages = await Promise.all(imagePromises);
+    images.push(...resolvedImages.filter((img): img is ExtractedImage => img !== null));
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(
+      `[PDF Reader MCP] Error extracting images from page ${String(pageNum)}: ${message}`
+    );
+  }
+
+  return images;
+};
+
+// Extract images from specified pages
+const extractImages = async (
+  pdfDocument: pdfjsLib.PDFDocumentProxy,
+  pagesToProcess: number[]
+): Promise<ExtractedImage[]> => {
+  const allImages: ExtractedImage[] = [];
+
+  // Process pages sequentially to avoid overwhelming PDF.js
+  for (const pageNum of pagesToProcess) {
+    try {
+      const page = await pdfDocument.getPage(pageNum);
+      const pageImages = await extractImagesFromPage(page, pageNum);
+      allImages.push(...pageImages);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `[PDF Reader MCP] Error getting page ${String(pageNum)} for image extraction: ${message}`
+      );
+    }
+  }
+
+  return allImages;
 };
 
 // Determines the actual list of pages to process based on target pages and total pages
@@ -329,7 +460,8 @@ const processSingleSource = async (
   source: z.infer<typeof PdfSourceSchema>,
   globalIncludeFullText: boolean,
   globalIncludeMetadata: boolean,
-  globalIncludePageCount: boolean
+  globalIncludePageCount: boolean,
+  globalIncludeImages: boolean
 ): Promise<PdfSourceResult> => {
   const sourceDescription: string = source.path ?? source.url ?? 'unknown source';
   let individualResult: PdfSourceResult = { source: sourceDescription, success: false };
@@ -383,6 +515,14 @@ const processSingleSource = async (
       }
     }
 
+    // 6. Extract Images (if needed)
+    if (globalIncludeImages && pagesToProcess.length > 0) {
+      const extractedImages = await extractImages(pdfDocument, pagesToProcess);
+      if (extractedImages.length > 0) {
+        output.images = extractedImages;
+      }
+    }
+
     individualResult = { ...individualResult, data: output, success: true };
   } catch (error: unknown) {
     let errorMessage = `Failed to process PDF from ${sourceDescription}.`;
@@ -419,12 +559,19 @@ export const handleReadPdfFunc = async (
     throw new McpError(ErrorCode.InvalidParams, `Argument validation failed: ${message}`);
   }
 
-  const { sources, include_full_text, include_metadata, include_page_count } = parsedArgs;
+  const { sources, include_full_text, include_metadata, include_page_count, include_images } =
+    parsedArgs;
 
   // Process all sources concurrently
   const results = await Promise.all(
     sources.map((source) =>
-      processSingleSource(source, include_full_text, include_metadata, include_page_count)
+      processSingleSource(
+        source,
+        include_full_text,
+        include_metadata,
+        include_page_count,
+        include_images
+      )
     )
   );
 
