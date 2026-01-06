@@ -165,7 +165,7 @@ jobs:
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
-        uses: docker/metadata-action@v5.5.1
+        uses: docker/metadata-action@v5.10.0
         with:
           images: sylphlab/pdf-reader-mcp
           # Use version from the build-archive job output
