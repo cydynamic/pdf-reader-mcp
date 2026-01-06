@@ -42,7 +42,7 @@ jobs:
         run: pnpm run test:cov # Fails job if tests fail or coverage < 100%
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4.5.0 # Use Codecov action with fixed version
+        uses: codecov/codecov-action@v5.5.2 # Use Codecov action with fixed version
         with:
           token: ${{ secrets.CODECOV_TOKEN }} # Use Codecov token
           files: ./coverage/lcov.info # Specify LCOV file path
