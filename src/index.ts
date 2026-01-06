@@ -2,8 +2,7 @@
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import type { z } from 'zod'; // Import Zod
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { z } from 'zod'; // Import Zod
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -21,9 +20,9 @@ import { allToolDefinitions } from './handlers/index.js';
 
 const server = new Server(
   {
-    name: 'filesystem-mcp',
-    version: '0.4.0', // Increment version for definition refactor
-    description: 'MCP Server for filesystem operations relative to the project root.',
+    name: 'pdf-reader-mcp',
+    version: '0.4.1', // Fixed JSON Schema compatibility issue
+    description: 'MCP Server for PDF reading operations relative to the project root.',
   },
   {
     capabilities: { tools: {} },
@@ -31,10 +30,10 @@ const server = new Server(
 );
 
 // Helper function to convert Zod schema to JSON schema for MCP
-// Use 'unknown' instead of 'any' for better type safety, although casting is still needed for the SDK
-const generateInputSchema = (schema: z.ZodType<unknown>): object => {
-  // Need to cast as 'unknown' then 'object' because zodToJsonSchema might return slightly incompatible types for MCP SDK
-  return zodToJsonSchema(schema, { target: 'openApi3' }) as unknown as object;
+// Zod v4 natively supports JSON Schema generation with default target: JSON Schema 2020-12
+const generateInputSchema = (schema: z.ZodType): object => {
+  // Use Zod v4's native toJSONSchema() - defaults to JSON Schema 2020-12 (perfect for MCP!)
+  return z.toJSONSchema(schema) as object;
 };
 
 server.setRequestHandler(ListToolsRequestSchema, () => {
@@ -68,11 +67,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 async function main(): Promise<void> {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error('[Filesystem MCP] Server running on stdio');
+  console.error('[PDF Reader MCP] Server running on stdio');
 }
 
 main().catch((error: unknown) => {
   // Specify 'unknown' type for catch variable
-  console.error('[Filesystem MCP] Server error:', error);
+  console.error('[PDF Reader MCP] Server error:', error);
   process.exit(1);
 });

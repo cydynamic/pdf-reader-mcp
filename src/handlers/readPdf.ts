@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import fs from 'node:fs/promises';
-import { resolvePath } from '../utils/pathUtils.js';
+import path from 'node:path';
+import { resolvePath, PROJECT_ROOT } from '../utils/pathUtils.js';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import type { ToolDefinition } from './index.js';
 
@@ -69,7 +70,7 @@ const pageSpecifierSchema = z.union([
 const PdfSourceSchema = z
   .object({
     path: z.string().min(1).optional().describe('Relative path to the local PDF file.'),
-    url: z.string().url().optional().describe('URL of the PDF file.'),
+    url: z.url().optional().describe('URL of the PDF file.'),
     pages: pageSpecifierSchema
       .optional()
       .describe(
@@ -183,11 +184,14 @@ const loadPdfDocument = async (
   source: { path?: string | undefined; url?: string | undefined }, // Explicitly allow undefined
   sourceDescription: string
 ): Promise<pdfjsLib.PDFDocumentProxy> => {
-  let pdfDataSource: Buffer | { url: string };
+  let pdfDataSource: { data: Uint8Array } | { url: string };
   try {
     if (source.path) {
       const safePath = resolvePath(source.path); // resolvePath handles security checks
-      pdfDataSource = await fs.readFile(safePath);
+      const fileBuffer = await fs.readFile(safePath);
+      pdfDataSource = {
+        data: new Uint8Array(fileBuffer.buffer, fileBuffer.byteOffset, fileBuffer.byteLength),
+      };
     } else if (source.url) {
       pdfDataSource = { url: source.url };
     } else {
@@ -211,7 +215,11 @@ const loadPdfDocument = async (
       source.path
     ) {
       // Specific handling for file not found
-      errorMessage = `File not found at '${source.path}'.`;
+      // Use imported PROJECT_ROOT for error message
+      const resolvedPath = path.resolve(PROJECT_ROOT, source.path);
+      errorMessage =
+        `File not found at '${source.path}'. Resolved to: '${resolvedPath}'. Project root: '${PROJECT_ROOT}'. ` +
+        `(Tip: Set PDF_READER_MCP_ROOT environment variable to specify the correct project root directory.)`;
       // Optionally keep errorCode as InvalidRequest or change if needed
     } else {
       // Generic error for other file prep issues or resolvePath errors
@@ -403,7 +411,7 @@ export const handleReadPdfFunc = async (
     if (error instanceof z.ZodError) {
       throw new McpError(
         ErrorCode.InvalidParams,
-        `Invalid arguments: ${error.errors.map((e) => `${e.path.join('.')} (${e.message})`).join(', ')}`
+        `Invalid arguments: ${error.issues.map((e: z.core.$ZodIssue) => `${e.path.join('.')} (${e.message})`).join(', ')}`
       );
     }
     // Added fallback for non-Zod errors during parsing
@@ -434,7 +442,9 @@ export const handleReadPdfFunc = async (
 export const readPdfToolDefinition: ToolDefinition = {
   name: 'read_pdf',
   description:
-    'Reads content/metadata from one or more PDFs (local/URL). Each source can specify pages to extract.',
+    'Reads content/metadata from PDFs. Paths must be relative to the project root. ' +
+    'Project root can be set via: 1) --root command line argument, 2) PDF_READER_MCP_ROOT environment variable, or 3) process.cwd() (default). ' +
+    'Absolute paths in the path parameter are rejected.',
   schema: ReadPdfArgsSchema,
   handler: handleReadPdfFunc,
 };
